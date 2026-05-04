@@ -1,0 +1,61 @@
+stages:
+  - verify
+  - build
+  - scan
+  - deploy
+
+variables:
+  IMAGE_NAME: "$ARTIFACTORY_DOCKER_REGISTRY/$ARTIFACTORY_DOCKER_REPO/$CI_PROJECT_NAME"
+  IMAGE_TAG: "$CI_COMMIT_SHORT_SHA"
+  DOCKER_HOST: "tcp://docker:2375"
+  DOCKER_TLS_CERTDIR: ""
+
+verify_dependencies:
+  stage: verify
+  image: python:3.12-slim
+  script:
+    - python -m pip install --upgrade pip
+    - pip install --no-cache-dir -r requirements.txt
+    - python -m compileall .
+    - python -c "import app"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+build_image:
+  stage: build
+  image: docker:27
+  services:
+    - name: docker:27-dind
+  script:
+    - echo "$ARTIFACTORY_PASSWORD" | docker login -u "$ARTIFACTORY_USER" --password-stdin "$ARTIFACTORY_DOCKER_REGISTRY"
+    - docker build --pull --cache-from "$IMAGE_NAME:buildcache" -t "$IMAGE_NAME:$IMAGE_TAG" -t "$IMAGE_NAME:buildcache" .
+    - docker push "$IMAGE_NAME:$IMAGE_TAG"
+    - docker push "$IMAGE_NAME:buildcache"
+  needs:
+    - verify_dependencies
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+scan_image:
+  stage: scan
+  image: aquasec/trivy:latest
+  script:
+    - trivy image --exit-code 1 --severity HIGH,CRITICAL "$IMAGE_NAME:$IMAGE_TAG"
+  needs:
+    - build_image
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+deploy_with_argocd:
+  stage: deploy
+  image: argoproj/argocd:v2.11.3
+  script:
+    - argocd login "$ARGOCD_SERVER" --username "$ARGOCD_USERNAME" --password "$ARGOCD_PASSWORD" --grpc-web
+    - argocd app set "$ARGOCD_APP" --kustomize-image "$IMAGE_NAME=$IMAGE_NAME:$IMAGE_TAG"
+    - argocd app sync "$ARGOCD_APP" --prune --timeout 300
+    - argocd app wait "$ARGOCD_APP" --health --sync --timeout 300
+  needs:
+    - scan_image
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual
